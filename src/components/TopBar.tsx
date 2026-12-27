@@ -19,11 +19,12 @@ interface TopBarProps {
 }
 
 const NAV_ITEMS: Array<{ id: ViewTab; label: string }> = [
-  { id: 'annotate', label: 'Annotate' },
   { id: 'dataset', label: 'Dataset' },
   { id: 'analyze', label: 'Analyze' },
   { id: 'organize', label: 'Organize' },
+  { id: 'annotate', label: 'Annotate' },
   { id: 'analytics', label: 'Analytics' },
+  { id: 'embeddings', label: 'Embeddings' },
   { id: 'export', label: 'Export' },
   { id: 'help', label: 'Help' },
 ];

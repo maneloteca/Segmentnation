@@ -46,6 +46,8 @@ interface AIProviderModalProps {
 interface LiveModelItem {
   id: string;
   name: string;
+  kind?: 'vision' | 'embedding';
+  supportsImage?: boolean;
 }
 
 const SAFE_MODEL_RE = /^[a-zA-Z0-9._:/@-]{1,128}$/;
@@ -67,6 +69,7 @@ export default function AIProviderModal({
   const [fetchingModels, setFetchingModels] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [modelSearch, setModelSearch] = useState('');
+  const [modelKindFilter, setModelKindFilter] = useState<'all' | 'vision' | 'embedding'>('all');
 
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<
@@ -120,6 +123,7 @@ export default function AIProviderModal({
     setLiveModels([]);
     setModelsError(null);
     setModelSearch('');
+    setModelKindFilter('all');
     setTestResult(null);
     if (info.id === selection.provider && selection.model.trim()) {
       setDraftModel(selection.model);
@@ -201,13 +205,32 @@ export default function AIProviderModal({
     }
   };
 
+  const liveModelCounts = useMemo(() => {
+    let vision = 0;
+    let embedding = 0;
+    for (const m of liveModels) {
+      if (m.kind === 'embedding') embedding += 1;
+      else vision += 1;
+    }
+    return { vision, embedding };
+  }, [liveModels]);
+
   const filteredLiveModels = useMemo(() => {
     const q = modelSearch.trim().toLowerCase();
-    if (!q) return liveModels.slice(0, 200);
     return liveModels
-      .filter((m) => m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q))
-      .slice(0, 200);
-  }, [liveModels, modelSearch]);
+      .filter((m) => {
+        if (modelKindFilter === 'vision' && m.kind === 'embedding') return false;
+        if (modelKindFilter === 'embedding' && m.kind !== 'embedding') return false;
+        if (!q) return true;
+        return m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q);
+      })
+      .slice(0, 250);
+  }, [liveModels, modelSearch, modelKindFilter]);
+
+  const selectedLiveModel = useMemo(
+    () => liveModels.find((m) => m.id === draftModel.trim()) ?? null,
+    [liveModels, draftModel]
+  );
 
   const trimmedModel = draftModel.trim();
   const modelValid = trimmedModel.length > 0 && SAFE_MODEL_RE.test(trimmedModel);
@@ -414,6 +437,22 @@ export default function AIProviderModal({
                 </p>
               )}
 
+              {(draftProvider === 'openrouter' || draftProvider === 'nanogpt') && (
+                <p className="text-[11px] text-[#8B95A5]">
+                  Live catalog for {activeInfo.name} is filtered to{' '}
+                  <span className="text-[#CBD5E1] font-medium">image-input (vision)</span> and{' '}
+                  <span className="text-[#CBD5E1] font-medium">embedding</span> models only.
+                </p>
+              )}
+
+              {selectedLiveModel?.kind === 'embedding' && (
+                <p className="text-[11px] text-[#F59E0B]">
+                  This is an embedding model — select it in the{' '}
+                  <span className="font-semibold">Embeddings</span> tab. For Suggest Boxes,
+                  Captioning, and Dataset Chat, pick an <span className="font-semibold">Image Input</span> model.
+                </p>
+              )}
+
               {!modelValid && trimmedModel.length > 0 && (
                 <p className="text-[11px] text-[#FCA5A5]">
                   Model ID may only include letters, numbers, and <code className="font-mono">._:/@-</code>.
@@ -461,17 +500,43 @@ export default function AIProviderModal({
 
               {liveModels.length > 0 && (
                 <div className="pt-2 border-t border-[#232834] space-y-2">
-                  <div className="relative">
-                    <Search className="w-3.5 h-3.5 text-[#8B95A5] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type="text"
-                      value={modelSearch}
-                      onChange={(e) => setModelSearch(e.target.value)}
-                      placeholder={`Filter ${liveModels.length} models from ${activeInfo.name}...`}
-                      className="w-full bg-[#12151B] border border-[#232834] focus:border-[#38BDF8] rounded-md pl-8 pr-3 py-1.5 text-xs text-[#E8ECF2] outline-none"
-                    />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative flex-1 min-w-[180px]">
+                      <Search className="w-3.5 h-3.5 text-[#8B95A5] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={modelSearch}
+                        onChange={(e) => setModelSearch(e.target.value)}
+                        placeholder={`Filter ${liveModels.length} models from ${activeInfo.name}...`}
+                        className="w-full bg-[#12151B] border border-[#232834] focus:border-[#38BDF8] rounded-md pl-8 pr-3 py-1.5 text-xs text-[#E8ECF2] outline-none"
+                      />
+                    </div>
+                    {liveModelCounts.embedding > 0 && (
+                      <div className="flex items-center p-0.5 rounded bg-[#12151B] border border-[#232834] text-[11px] shrink-0">
+                        {(
+                          [
+                            { id: 'all', label: `All (${liveModels.length})` },
+                            { id: 'vision', label: `Image Input (${liveModelCounts.vision})` },
+                            { id: 'embedding', label: `Embeddings (${liveModelCounts.embedding})` },
+                          ] as const
+                        ).map((tab) => (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => setModelKindFilter(tab.id)}
+                            className={`px-2 py-1 rounded transition-colors whitespace-nowrap ${
+                              modelKindFilter === tab.id
+                                ? 'bg-[#181C24] text-[#38BDF8] font-medium'
+                                : 'text-[#8B95A5] hover:text-[#E8ECF2]'
+                            }`}
+                          >
+                            {tab.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                  <div className="max-h-40 overflow-y-auto border border-[#232834] rounded-md divide-y divide-[#232834] bg-[#12151B]">
+                  <div className="max-h-44 overflow-y-auto border border-[#232834] rounded-md divide-y divide-[#232834] bg-[#12151B]">
                     {filteredLiveModels.length === 0 ? (
                       <div className="px-3 py-3 text-[11px] text-[#8B95A5] text-center">
                         No models match "{modelSearch}".
@@ -479,9 +544,17 @@ export default function AIProviderModal({
                     ) : (
                       filteredLiveModels.map((item) => {
                         const isPicked = draftModel.trim() === item.id;
+                        const kindLabel =
+                          item.kind === 'embedding'
+                            ? item.supportsImage
+                              ? 'Embed · Image+Text'
+                              : 'Embed'
+                            : item.kind === 'vision'
+                              ? 'Image Input'
+                              : null;
                         return (
                           <button
-                            key={item.id}
+                            key={`${item.kind ?? 'm'}:${item.id}`}
                             type="button"
                             onClick={() => {
                               setDraftModel(item.id);
@@ -493,10 +566,25 @@ export default function AIProviderModal({
                                 : 'text-[#CBD5E1] hover:bg-[#181C24]'
                             }`}
                           >
-                            <span className="font-mono text-[11px] truncate">{item.id}</span>
-                            {item.name && item.name !== item.id && (
-                              <span className="text-[11px] text-[#8B95A5] truncate max-w-[45%] shrink-0">
-                                {item.name}
+                            <div className="min-w-0 flex-1">
+                              <div className="font-mono text-[11px] truncate">{item.id}</div>
+                              {item.name && item.name !== item.id && (
+                                <div className="text-[10px] text-[#8B95A5] truncate">
+                                  {item.name}
+                                </div>
+                              )}
+                            </div>
+                            {kindLabel && (
+                              <span
+                                className={`text-[10px] font-mono shrink-0 ${
+                                  item.kind === 'embedding'
+                                    ? item.supportsImage
+                                      ? 'text-[#38BDF8]'
+                                      : 'text-[#8B95A5]'
+                                    : 'text-[#22C55E]'
+                                }`}
+                              >
+                                {kindLabel}
                               </span>
                             )}
                           </button>

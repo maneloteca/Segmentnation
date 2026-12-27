@@ -12,6 +12,7 @@ export type ViewTab =
   | 'analyze'
   | 'organize'
   | 'analytics'
+  | 'embeddings'
   | 'export'
   | 'help';
 
@@ -259,5 +260,44 @@ export interface AIProviderInfo {
   defaultModel: string;
   recommendedModels: Array<{ id: string; label: string }>;
 }
+
+export type EmbeddingProviderId = 'gemini' | 'nanogpt' | 'openrouter';
+
+export type EmbeddingModality = 'multimodal' | 'image' | 'text';
+
+export interface EmbeddingModelInfo {
+  id: string;
+  name: string;
+  supportsImage: boolean;
+  supportsText: boolean;
+  defaultDimensions?: number;
+}
+
+export interface EmbeddingProviderInfo {
+  id: EmbeddingProviderId;
+  name: string;
+  endpointDisplay: string;
+  configured: boolean;
+  requiredEnvVars: string[];
+  defaultModel: string;
+  recommendedModels: EmbeddingModelInfo[];
+}
+
+export interface ImageEmbeddingRecord {
+  /** Composite key: `${projectId}::${provider}::${model}::${modality}::${imageId}` */
+  key: string;
+  projectId: string;
+  imageId: string;
+  provider: EmbeddingProviderId;
+  model: string;
+  modality: EmbeddingModality;
+  dimensions: number;
+  /** L2-normalized embedding vector */
+  vector: number[];
+  /** Content + metadata signature to detect stale embeddings */
+  inputSignature: string;
+  createdAt: number;
+}
+
 
 

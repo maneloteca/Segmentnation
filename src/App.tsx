@@ -60,6 +60,7 @@ import OrganizeView from './components/OrganizeView';
 import CaptionStudioView from './components/CaptionStudioView';
 import DatasetChatDock from './components/DatasetChatDock';
 import AnalyticsView from './components/AnalyticsView';
+import EmbeddingsView from './components/EmbeddingsView';
 import ExportView from './components/ExportView';
 import HelpView from './components/HelpView';
 import ProjectModal from './components/ProjectModal';
@@ -951,6 +952,64 @@ export default function App() {
     return count;
   }, [images, pendingDeleteTax]);
 
+  const handleMoveObjectToClass = useCallback(
+    async (fromClassId: string, objectId: string, toClassId: string) => {
+      if (!activeProject || fromClassId === toClassId) return;
+      const sourceClass = activeProject.classes.find((c) => c.id === fromClassId);
+      const targetClass = activeProject.classes.find((c) => c.id === toClassId);
+      const movingObj = sourceClass?.objects.find((o) => o.id === objectId);
+      if (!sourceClass || !targetClass || !movingObj) return;
+
+      const movedObj = { ...movingObj, classId: toClassId };
+      const nextClasses = activeProject.classes.map((c) => {
+        if (c.id === fromClassId) {
+          return { ...c, objects: c.objects.filter((o) => o.id !== objectId) };
+        }
+        if (c.id === toClassId) {
+          return { ...c, objects: [...c.objects, movedObj] };
+        }
+        return c;
+      });
+
+      const now = Date.now();
+      let updatedAnnotationCount = 0;
+      const modifiedImages: DatasetImage[] = [];
+      const nextImages = images.map((img) => {
+        let changed = false;
+        const nextAnns = img.annotations.map((a) => {
+          if (a.objectId === objectId && a.classId === fromClassId) {
+            changed = true;
+            updatedAnnotationCount += 1;
+            return { ...a, classId: toClassId };
+          }
+          return a;
+        });
+        if (!changed) return img;
+        const nextImg = { ...img, annotations: nextAnns, updatedAt: now };
+        modifiedImages.push(nextImg);
+        return nextImg;
+      });
+
+      await persistProject({ ...activeProject, classes: nextClasses, updatedAt: now });
+      if (modifiedImages.length > 0) {
+        await saveDatasetImagesBulk(modifiedImages);
+        setImages(nextImages);
+      }
+
+      if (activeClassId === fromClassId && activeObjectId === objectId) {
+        setActiveClassId(toClassId);
+      }
+
+      pushToast(
+        updatedAnnotationCount > 0
+          ? `Moved "${movingObj.name}" to "${targetClass.name}" (${updatedAnnotationCount} annotation${updatedAnnotationCount === 1 ? '' : 's'} updated).`
+          : `Moved "${movingObj.name}" to "${targetClass.name}".`,
+        'success'
+      );
+    },
+    [activeProject, images, persistProject, activeClassId, activeObjectId, pushToast]
+  );
+
   const handleConfirmDeleteTaxonomy = useCallback(
     async (
       resolution:
@@ -995,9 +1054,10 @@ export default function App() {
       const stillValid = nextClasses.some(
         (c) => c.id === activeClassId && c.objects.some((o) => o.id === activeObjectId)
       );
-      if (!stillValid && nextClasses[0]?.objects[0]) {
-        setActiveClassId(nextClasses[0].id);
-        setActiveObjectId(nextClasses[0].objects[0].id);
+      const fallbackClass = nextClasses.find((c) => c.objects.length > 0);
+      if (!stillValid && fallbackClass?.objects[0]) {
+        setActiveClassId(fallbackClass.id);
+        setActiveObjectId(fallbackClass.objects[0].id);
       }
 
       pushToast('Updated Class → Object taxonomy.', 'info');
@@ -1980,6 +2040,9 @@ export default function App() {
                   onAcceptAnnotationAI={handleAcceptAnnotationAI}
                   onUpdateImageMeta={handleUpdateImageMeta}
                   onUpdateClasses={handleUpdateClasses}
+                  onMoveObjectToClass={(fromClassId, objectId, toClassId) =>
+                    void handleMoveObjectToClass(fromClassId, objectId, toClassId)
+                  }
                   onDeleteClassOrObject={setPendingDeleteTax}
                   onRunAIDetect={() => void handleRunAIDetect()}
                   onCancelAIDetect={handleCancelAIDetect}
@@ -2089,6 +2152,30 @@ export default function App() {
               handleSelectImage(id);
               setActiveTab('annotate');
             }}
+          />
+        )}
+
+        {activeTab === 'embeddings' && (
+          <EmbeddingsView
+            project={activeProject}
+            images={images}
+            imageUrls={imageUrls}
+            selectedIds={selectedImageIds}
+            onChangeSelectedIds={setSelectedImageIds}
+            onUpdateImagesBulk={handleApplyMetaBatch}
+            onBulkUpdateSplit={(ids, split) => void handleBulkUpdateSplit(ids, split)}
+            onDeleteImage={(id) => void handleDeleteImage(id)}
+            onOpenImage={(id, mode) => {
+              handleSelectImage(id);
+              if (mode) setAnnotateMode(mode);
+              setActiveTab('annotate');
+            }}
+            onGoToDataset={() => setActiveTab('dataset')}
+            onGoToCaptionStudio={() => {
+              setAnnotateMode('caption');
+              setActiveTab('annotate');
+            }}
+            onNotify={pushToast}
           />
         )}
 

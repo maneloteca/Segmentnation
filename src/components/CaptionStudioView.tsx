@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ChevronDown,
@@ -41,6 +41,29 @@ interface CaptionStudioViewProps {
 
 type QueueFilter = 'all' | 'todo' | 'done';
 
+const CAPTION_QUEUE_WIDTH_KEY = 'reticle_caption_queue_width_v1';
+const CAPTION_INSPECTOR_WIDTH_KEY = 'reticle_caption_inspector_width_v1';
+const DEFAULT_LEFT_WIDTH = 256;
+const MIN_LEFT_WIDTH = 180;
+const MAX_LEFT_WIDTH = 480;
+const DEFAULT_RIGHT_WIDTH = 384;
+const MIN_RIGHT_WIDTH = 280;
+const MAX_RIGHT_WIDTH = 620;
+
+function loadSavedWidth(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      return Math.max(min, Math.min(max, Math.round(parsed)));
+    }
+  } catch {
+    // Ignore storage read issues
+  }
+  return fallback;
+}
+
 export default function CaptionStudioView({
   project,
   images,
@@ -74,6 +97,120 @@ export default function CaptionStudioView({
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [batchOverwriteAll, setBatchOverwriteAll] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+
+  // Resizable sidebars
+  const [leftWidth, setLeftWidth] = useState<number>(() =>
+    loadSavedWidth(CAPTION_QUEUE_WIDTH_KEY, DEFAULT_LEFT_WIDTH, MIN_LEFT_WIDTH, MAX_LEFT_WIDTH)
+  );
+  const [rightWidth, setRightWidth] = useState<number>(() =>
+    loadSavedWidth(
+      CAPTION_INSPECTOR_WIDTH_KEY,
+      DEFAULT_RIGHT_WIDTH,
+      MIN_RIGHT_WIDTH,
+      MAX_RIGHT_WIDTH
+    )
+  );
+  const [resizingSide, setResizingSide] = useState<'left' | 'right' | null>(null);
+  const leftWidthRef = useRef(leftWidth);
+  leftWidthRef.current = leftWidth;
+  const rightWidthRef = useRef(rightWidth);
+  rightWidthRef.current = rightWidth;
+
+  const persistWidth = useCallback((key: string, w: number) => {
+    try {
+      window.localStorage.setItem(key, String(Math.round(w)));
+    } catch {
+      // Ignore storage write issues
+    }
+  }, []);
+
+  const handleStartResize = useCallback(
+    (side: 'left' | 'right') => (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = side === 'left' ? leftWidthRef.current : rightWidthRef.current;
+      setResizingSide(side);
+
+      const prevCursor = document.body.style.cursor;
+      const prevSelect = document.body.style.userSelect;
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+
+      const onMove = (ev: PointerEvent) => {
+        if (side === 'left') {
+          const maxAllowed = Math.min(
+            MAX_LEFT_WIDTH,
+            Math.max(MIN_LEFT_WIDTH, window.innerWidth - rightWidthRef.current - 260)
+          );
+          const next = Math.max(
+            MIN_LEFT_WIDTH,
+            Math.min(maxAllowed, Math.round(startW + (ev.clientX - startX)))
+          );
+          setLeftWidth(next);
+        } else {
+          const maxAllowed = Math.min(
+            MAX_RIGHT_WIDTH,
+            Math.max(MIN_RIGHT_WIDTH, window.innerWidth - leftWidthRef.current - 260)
+          );
+          const next = Math.max(
+            MIN_RIGHT_WIDTH,
+            Math.min(maxAllowed, Math.round(startW + (startX - ev.clientX)))
+          );
+          setRightWidth(next);
+        }
+      };
+
+      const onUp = () => {
+        setResizingSide(null);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevSelect;
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        if (side === 'left') {
+          persistWidth(CAPTION_QUEUE_WIDTH_KEY, leftWidthRef.current);
+        } else {
+          persistWidth(CAPTION_INSPECTOR_WIDTH_KEY, rightWidthRef.current);
+        }
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    },
+    [persistWidth]
+  );
+
+  const handleResetSide = useCallback(
+    (side: 'left' | 'right') => () => {
+      if (side === 'left') {
+        setLeftWidth(DEFAULT_LEFT_WIDTH);
+        persistWidth(CAPTION_QUEUE_WIDTH_KEY, DEFAULT_LEFT_WIDTH);
+      } else {
+        setRightWidth(DEFAULT_RIGHT_WIDTH);
+        persistWidth(CAPTION_INSPECTOR_WIDTH_KEY, DEFAULT_RIGHT_WIDTH);
+      }
+    },
+    [persistWidth]
+  );
+
+  useEffect(() => {
+    const onWinResize = () => {
+      const maxLeft = Math.min(
+        MAX_LEFT_WIDTH,
+        Math.max(MIN_LEFT_WIDTH, window.innerWidth - rightWidthRef.current - 260)
+      );
+      const maxRight = Math.min(
+        MAX_RIGHT_WIDTH,
+        Math.max(MIN_RIGHT_WIDTH, window.innerWidth - leftWidthRef.current - 260)
+      );
+      setLeftWidth((prev) => Math.min(prev, maxLeft));
+      setRightWidth((prev) => Math.min(prev, maxRight));
+    };
+    window.addEventListener('resize', onWinResize);
+    return () => window.removeEventListener('resize', onWinResize);
+  }, []);
 
   useEffect(() => {
     setTriggerInput(project.triggerWord ?? '');
@@ -391,7 +528,29 @@ export default function CaptionStudioView({
   return (
     <div className="flex-1 flex min-h-0 overflow-hidden bg-[#0B0D10]">
       {/* Left Thumbnail Queue */}
-      <aside className="w-64 shrink-0 border-r border-[#232834] bg-[#12151B] flex flex-col min-h-0">
+      <aside
+        style={{ width: leftWidth }}
+        className="relative shrink-0 border-r border-[#232834] bg-[#12151B] flex flex-col min-h-0"
+      >
+        {/* Right-edge mouse drag resize handle */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize Caption Queue panel"
+          title="Drag to resize · Double-click to reset"
+          onPointerDown={handleStartResize('left')}
+          onDoubleClick={handleResetSide('left')}
+          className="absolute top-0 bottom-0 -right-1 w-2.5 cursor-col-resize z-30 group flex justify-center touch-none"
+        >
+          <div
+            className={`w-[2px] h-full transition-colors ${
+              resizingSide === 'left'
+                ? 'bg-[#38BDF8]'
+                : 'bg-transparent group-hover:bg-[#38BDF8]/80'
+            }`}
+          />
+        </div>
+
         <div className="p-3 border-b border-[#232834] space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-[#E8ECF2]">Caption Queue</span>
@@ -604,7 +763,30 @@ export default function CaptionStudioView({
       </main>
 
       {/* Right Caption Inspector */}
-      <aside className="w-96 shrink-0 border-l border-[#232834] bg-[#12151B] overflow-y-auto p-4 space-y-4 pb-16">
+      <aside
+        style={{ width: rightWidth }}
+        className="relative shrink-0 border-l border-[#232834] bg-[#12151B] flex flex-col min-h-0"
+      >
+        {/* Left-edge mouse drag resize handle */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize Caption Inspector panel"
+          title="Drag to resize · Double-click to reset"
+          onPointerDown={handleStartResize('right')}
+          onDoubleClick={handleResetSide('right')}
+          className="absolute top-0 bottom-0 -left-1 w-2.5 cursor-col-resize z-30 group flex justify-center touch-none"
+        >
+          <div
+            className={`w-[2px] h-full transition-colors ${
+              resizingSide === 'right'
+                ? 'bg-[#38BDF8]'
+                : 'bg-transparent group-hover:bg-[#38BDF8]/80'
+            }`}
+          />
+        </div>
+
+        <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4 pb-16">
         {/* AI Caption Generation Controls */}
         <div className="space-y-2.5 pb-4 border-b border-[#232834]">
           <div className="flex items-center justify-between">
@@ -907,6 +1089,7 @@ export default function CaptionStudioView({
               </button>
             </div>
           )}
+        </div>
         </div>
       </aside>
     </div>

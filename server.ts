@@ -837,18 +837,145 @@ async function startServer() {
     res.json({ providers: getProviderStatuses() });
   });
 
+  function extractModalityList(raw: unknown): string[] {
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((item) => {
+        if (typeof item === 'string') return item.toLowerCase().trim();
+        if (item && typeof item === 'object') {
+          const obj = item as Record<string, unknown>;
+          return String(obj.type ?? obj.modality ?? obj.name ?? '').toLowerCase().trim();
+        }
+        return '';
+      })
+      .filter(Boolean);
+  }
+
+  function looksMultimodalEmbeddingModel(id: string, name?: string): boolean {
+    const hay = `${id} ${name ?? ''}`.toLowerCase();
+    return /(embedding-2|embed-vl|multimodal|clip|siglip|vision-embed|vl-embed|jina-clip|nomic-embed-vision|voyage-multimodal)/i.test(
+      hay
+    );
+  }
+
+  function acceptsImageInput(entry: Record<string, unknown>): boolean {
+    const capabilities =
+      entry.capabilities && typeof entry.capabilities === 'object'
+        ? (entry.capabilities as Record<string, unknown>)
+        : null;
+    if (capabilities?.vision === true || capabilities?.image_input === true) {
+      return true;
+    }
+    if (entry.supports_vision === true || entry.vision === true) {
+      return true;
+    }
+
+    const arch =
+      entry.architecture && typeof entry.architecture === 'object'
+        ? (entry.architecture as Record<string, unknown>)
+        : null;
+    const inputMods = [
+      ...extractModalityList(arch?.input_modalities),
+      ...extractModalityList(entry.input_modalities),
+    ];
+    if (inputMods.includes('image')) {
+      return true;
+    }
+
+    const modalityStr = typeof arch?.modality === 'string' ? arch.modality.toLowerCase() : '';
+    if (modalityStr) {
+      const inputSide = modalityStr.split('->')[0] ?? '';
+      if (inputSide.includes('image')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isEmbeddingModelEntry(entry: Record<string, unknown>): boolean {
+    const arch =
+      entry.architecture && typeof entry.architecture === 'object'
+        ? (entry.architecture as Record<string, unknown>)
+        : null;
+    const outputMods = [
+      ...extractModalityList(arch?.output_modalities),
+      ...extractModalityList(entry.output_modalities),
+    ];
+    if (outputMods.some((m) => m === 'embeddings' || m === 'embedding')) {
+      return true;
+    }
+    const modalityStr = typeof arch?.modality === 'string' ? arch.modality.toLowerCase() : '';
+    if (modalityStr.includes('->')) {
+      const outputSide = modalityStr.split('->')[1] ?? '';
+      if (outputSide.includes('embed')) return true;
+    }
+    const typeStr = String(entry.type ?? entry.object ?? '').toLowerCase();
+    return typeStr.includes('embed');
+  }
+
+  function supportsTextOutput(entry: Record<string, unknown>): boolean {
+    const arch =
+      entry.architecture && typeof entry.architecture === 'object'
+        ? (entry.architecture as Record<string, unknown>)
+        : null;
+    const outputMods = [
+      ...extractModalityList(arch?.output_modalities),
+      ...extractModalityList(entry.output_modalities),
+    ];
+    if (outputMods.length === 0) {
+      const modalityStr = typeof arch?.modality === 'string' ? arch.modality.toLowerCase() : '';
+      if (modalityStr.includes('->')) {
+        return (modalityStr.split('->')[1] ?? '').includes('text');
+      }
+      return true;
+    }
+    return outputMods.includes('text');
+  }
+
+  function hasDetailedModalityMetadata(list: Array<Record<string, unknown>>): boolean {
+    return list.some((entry) => {
+      const arch =
+        entry.architecture && typeof entry.architecture === 'object'
+          ? (entry.architecture as Record<string, unknown>)
+          : null;
+      const cap =
+        entry.capabilities && typeof entry.capabilities === 'object'
+          ? (entry.capabilities as Record<string, unknown>)
+          : null;
+      return Boolean(
+        arch?.input_modalities ||
+          arch?.modality ||
+          entry.input_modalities ||
+          (cap && 'vision' in cap)
+      );
+    });
+  }
+
+  function looksVisionModelSlug(id: string, name?: string): boolean {
+    const hay = `${id} ${name ?? ''}`.toLowerCase();
+    if (/(whisper|tts|audio|speech|sora|veo|imagen|flux|stable-diffusion|midjourney|dall-e|recraft|ideogram|kling|runway|music)/i.test(hay)) {
+      return false;
+    }
+    return /(vision|-vl\b|\bvl-|pixtral|llava|internvl|molmo|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|o3|o4-mini|gemini-|claude-3|claude-4|claude-sonnet|claude-opus|claude-haiku|llama-4|llama-3\.2-.*vision|grok-2-vision|grok-4|gemma-3|mistral-small-3|qvq|kimi-vl|glm-4v|glm-4\.5v|minicpm-v)/i.test(
+      hay
+    );
+  }
+
   // Fetch live models list from Google AI (Gemini) or OpenAI-compatible providers
   app.post('/api/ai/models', async (req, res) => {
     const provider = normalizeProvider((req.body as { provider?: unknown })?.provider);
     try {
       if (provider === 'gemini') {
         const betaAi = createGeminiClient('v1beta');
-        const seen = new Map<string, { id: string; name: string }>();
+        const seen = new Map<
+          string,
+          { id: string; name: string; kind: 'vision' | 'embedding'; supportsImage: boolean }
+        >();
 
         // Include curated recommended Gemini aliases first so they are always easy to pick
         const geminiInfo = getProviderStatuses().find((p) => p.id === 'gemini');
         for (const m of geminiInfo?.recommendedModels ?? []) {
-          seen.set(m.id, { id: m.id, name: m.label });
+          seen.set(m.id, { id: m.id, name: m.label, kind: 'vision', supportsImage: true });
         }
 
         // Exclude non-vision/specialized audio-image-video-embedding and deprecated legacy models
@@ -876,7 +1003,7 @@ async function startServer() {
 
           const displayName = (m.displayName || id).trim();
           if (!seen.has(id)) {
-            seen.set(id, { id, name: displayName });
+            seen.set(id, { id, name: displayName, kind: 'vision', supportsImage: true });
           }
         }
 
@@ -886,15 +1013,127 @@ async function startServer() {
 
       const config = resolveOpenAICompatibleConfig(provider);
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15000);
+      const timer = setTimeout(() => controller.abort(), 18000);
       try {
+        const headers: Record<string, string> = {
+          Authorization: `Bearer ${config.apiKey}`,
+          ...config.extraHeaders,
+        };
+
+        if (provider === 'openrouter' || provider === 'nanogpt') {
+          const modelsUrl =
+            provider === 'nanogpt'
+              ? `${config.baseUrl}/models?detailed=true`
+              : `${config.baseUrl}/models`;
+          const embedModelsUrl =
+            provider === 'nanogpt'
+              ? `${config.baseUrl}/embedding-models`
+              : `${config.baseUrl}/embeddings/models`;
+
+          const [modelsRes, embedSettled] = await Promise.all([
+            fetch(modelsUrl, {
+              method: 'GET',
+              redirect: 'error',
+              headers,
+              signal: controller.signal,
+            }),
+            fetch(embedModelsUrl, {
+              method: 'GET',
+              redirect: 'error',
+              headers,
+              signal: controller.signal,
+            })
+              .then(async (r) => (r.ok ? r.text() : null))
+              .catch(() => null),
+          ]);
+
+          const rawModels = await modelsRes.text();
+          if (!modelsRes.ok) {
+            throw new Error(`${provider} (${modelsRes.status}): ${rawModels.slice(0, 180)}`);
+          }
+
+          const parsedModels = JSON.parse(rawModels) as
+            | Array<Record<string, unknown>>
+            | { data?: Array<Record<string, unknown>>; models?: Array<Record<string, unknown>> };
+          const rawList = Array.isArray(parsedModels)
+            ? parsedModels
+            : Array.isArray(parsedModels.data)
+              ? parsedModels.data
+              : Array.isArray(parsedModels.models)
+                ? parsedModels.models
+                : [];
+
+          const hasMetadata = hasDetailedModalityMetadata(rawList);
+          const visionSeen = new Map<
+            string,
+            { id: string; name: string; kind: 'vision' | 'embedding'; supportsImage: boolean }
+          >();
+          const embedSeen = new Map<
+            string,
+            { id: string; name: string; kind: 'vision' | 'embedding'; supportsImage: boolean }
+          >();
+
+          for (const entry of rawList) {
+            if (entry.available === false) continue;
+            const id = String(entry.id || entry.model || entry.slug || '').trim();
+            if (!id) continue;
+            const name = String(entry.name || entry.label || id).trim();
+
+            if (isEmbeddingModelEntry(entry)) {
+              const supportsImage =
+                acceptsImageInput(entry) || looksMultimodalEmbeddingModel(id, name);
+              embedSeen.set(id, { id, name, kind: 'embedding', supportsImage });
+              continue;
+            }
+
+            const isImageInput = hasMetadata
+              ? acceptsImageInput(entry) && supportsTextOutput(entry)
+              : looksVisionModelSlug(id, name);
+
+            if (isImageInput) {
+              visionSeen.set(id, { id, name, kind: 'vision', supportsImage: true });
+            }
+          }
+
+          if (embedSettled) {
+            try {
+              const parsedEmbed = JSON.parse(embedSettled) as
+                | Array<Record<string, unknown>>
+                | { data?: Array<Record<string, unknown>>; models?: Array<Record<string, unknown>> };
+              const embedList = Array.isArray(parsedEmbed)
+                ? parsedEmbed
+                : Array.isArray(parsedEmbed.data)
+                  ? parsedEmbed.data
+                  : Array.isArray(parsedEmbed.models)
+                    ? parsedEmbed.models
+                    : [];
+
+              for (const entry of embedList) {
+                if (entry.available === false) continue;
+                const id = String(entry.id || entry.model || entry.slug || '').trim();
+                if (!id) continue;
+                const name = String(entry.name || entry.label || id).trim();
+                const supportsImage =
+                  acceptsImageInput(entry) || looksMultimodalEmbeddingModel(id, name);
+                embedSeen.set(id, { id, name, kind: 'embedding', supportsImage });
+              }
+            } catch {
+              // Ignore malformed secondary embedding catalog payload
+            }
+          }
+
+          const embedSorted = Array.from(embedSeen.values()).sort(
+            (a, b) => Number(b.supportsImage) - Number(a.supportsImage)
+          );
+          const combined = [...Array.from(visionSeen.values()), ...embedSorted].slice(0, 400);
+          res.json({ models: combined });
+          return;
+        }
+
         const upstream = await fetch(`${config.baseUrl}/models`, {
           method: 'GET',
           redirect: 'error',
-          headers: {
-            Authorization: `Bearer ${config.apiKey}`,
-            ...config.extraHeaders,
-          },
+          headers,
           signal: controller.signal,
         });
         const raw = await upstream.text();
@@ -1909,6 +2148,541 @@ async function startServer() {
         provider,
         model: modelUsed,
       });
+    } catch (err) {
+      const { status, message } =
+        provider === 'gemini' ? formatGeminiError(err) : formatOpenAICompatibleError(err);
+      const details = err instanceof Error ? err.message.slice(0, 500) : undefined;
+      res.status(status).json({ error: message, details });
+    }
+  });
+
+  // ---------------- Embeddings API (Gemini, NanoGPT, OpenRouter) ----------------
+
+  type EmbeddingProviderId = 'gemini' | 'nanogpt' | 'openrouter';
+  type EmbeddingModality = 'multimodal' | 'image' | 'text';
+
+  interface EmbeddingModelDescriptor {
+    id: string;
+    name: string;
+    supportsImage: boolean;
+    supportsText: boolean;
+    defaultDimensions?: number;
+  }
+
+  const DEFAULT_EMBEDDING_MODELS: Record<EmbeddingProviderId, EmbeddingModelDescriptor[]> = {
+    gemini: [
+      {
+        id: 'gemini-embedding-2',
+        name: 'Gemini Embedding 2 (Multimodal: Image + Text)',
+        supportsImage: true,
+        supportsText: true,
+        defaultDimensions: 3072,
+      },
+      {
+        id: 'gemini-embedding-001',
+        name: 'Gemini Embedding 001 (Text)',
+        supportsImage: false,
+        supportsText: true,
+        defaultDimensions: 3072,
+      },
+    ],
+    openrouter: [
+      {
+        id: 'openai/text-embedding-3-small',
+        name: 'OpenAI Text Embedding 3 Small',
+        supportsImage: false,
+        supportsText: true,
+        defaultDimensions: 1536,
+      },
+      {
+        id: 'openai/text-embedding-3-large',
+        name: 'OpenAI Text Embedding 3 Large',
+        supportsImage: false,
+        supportsText: true,
+        defaultDimensions: 3072,
+      },
+      {
+        id: 'google/gemini-embedding-001',
+        name: 'Google Gemini Embedding 001',
+        supportsImage: false,
+        supportsText: true,
+        defaultDimensions: 3072,
+      },
+      {
+        id: 'nvidia/llama-nemotron-embed-vl-1b-v2:free',
+        name: 'Nemotron Embed VL 1B (Image + Text)',
+        supportsImage: true,
+        supportsText: true,
+      },
+    ],
+    nanogpt: [
+      {
+        id: 'text-embedding-3-small',
+        name: 'Text Embedding 3 Small',
+        supportsImage: false,
+        supportsText: true,
+        defaultDimensions: 1536,
+      },
+      {
+        id: 'text-embedding-3-large',
+        name: 'Text Embedding 3 Large',
+        supportsImage: false,
+        supportsText: true,
+        defaultDimensions: 3072,
+      },
+      {
+        id: 'BAAI/bge-large-en-v1.5',
+        name: 'BAAI BGE Large EN v1.5',
+        supportsImage: false,
+        supportsText: true,
+        defaultDimensions: 1024,
+      },
+    ],
+  };
+
+  function normalizeEmbeddingProvider(raw: unknown): EmbeddingProviderId {
+    if (raw === 'nanogpt' || raw === 'openrouter') return raw;
+    return 'gemini';
+  }
+
+  function l2NormalizeVector(raw: number[]): number[] {
+    let sumSq = 0;
+    for (let i = 0; i < raw.length; i++) {
+      const v = Number(raw[i]) || 0;
+      sumSq += v * v;
+    }
+    const norm = Math.sqrt(sumSq);
+    if (!Number.isFinite(norm) || norm <= 1e-12) return raw.map((v) => Number(v) || 0);
+    return raw.map((v) => (Number(v) || 0) / norm);
+  }
+
+  // Shared looksMultimodalEmbeddingModel / acceptsImageInput helpers are defined above.
+
+  // Non-secret embedding provider status + curated default models
+  app.get('/api/ai/embedding-providers', (_req, res) => {
+    res.json({
+      providers: [
+        {
+          id: 'gemini',
+          name: 'Gemini (Built-in)',
+          endpointDisplay: 'Google Gemini embedContent API',
+          configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+          requiredEnvVars: ['GEMINI_API_KEY'],
+          defaultModel: 'gemini-embedding-2',
+          recommendedModels: DEFAULT_EMBEDDING_MODELS.gemini,
+        },
+        {
+          id: 'nanogpt',
+          name: 'NanoGPT',
+          endpointDisplay: `${PROVIDER_PRESETS.nanogpt.baseUrl}/embeddings`,
+          configured: Boolean(process.env.NANOGPT_API_KEY?.trim()),
+          requiredEnvVars: ['NANOGPT_API_KEY'],
+          defaultModel: 'text-embedding-3-small',
+          recommendedModels: DEFAULT_EMBEDDING_MODELS.nanogpt,
+        },
+        {
+          id: 'openrouter',
+          name: 'OpenRouter',
+          endpointDisplay: `${PROVIDER_PRESETS.openrouter.baseUrl}/embeddings`,
+          configured: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
+          requiredEnvVars: ['OPENROUTER_API_KEY'],
+          defaultModel: 'openai/text-embedding-3-small',
+          recommendedModels: DEFAULT_EMBEDDING_MODELS.openrouter,
+        },
+      ],
+    });
+  });
+
+  // Live embedding model discovery per provider
+  app.post('/api/ai/embedding-models', async (req, res) => {
+    const provider = normalizeEmbeddingProvider((req.body as { provider?: unknown })?.provider);
+    try {
+      if (provider === 'gemini') {
+        const betaAi = createGeminiClient('v1beta');
+        const seen = new Map<string, EmbeddingModelDescriptor>();
+        for (const preset of DEFAULT_EMBEDDING_MODELS.gemini) {
+          seen.set(preset.id, preset);
+        }
+
+        const pager = await betaAi.models.list({ config: { pageSize: 100 } });
+        let count = 0;
+        for await (const m of pager) {
+          count += 1;
+          if (count > 250) break;
+          const id = (m.name || '').trim().replace(/^models\//i, '');
+          if (!id) continue;
+          const actions = Array.isArray(m.supportedActions) ? m.supportedActions : [];
+          const isEmbed =
+            actions.includes('embedContent') || /embedding/i.test(id);
+          if (!isEmbed) continue;
+          // Exclude retired legacy gecko/embedding-001 palm models
+          if (/gecko|text-embedding-004|embedding-001$/i.test(id) && !id.startsWith('gemini-')) {
+            continue;
+          }
+          if (!seen.has(id)) {
+            const displayName = (m.displayName || id).trim();
+            seen.set(id, {
+              id,
+              name: displayName,
+              supportsImage: looksMultimodalEmbeddingModel(id, displayName),
+              supportsText: true,
+            });
+          }
+        }
+        res.json({ models: Array.from(seen.values()) });
+        return;
+      }
+
+      if (provider === 'nanogpt') {
+        const config = resolveOpenAICompatibleConfig('nanogpt');
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15000);
+        try {
+          const upstream = await fetch(`${config.baseUrl}/embedding-models`, {
+            method: 'GET',
+            redirect: 'error',
+            headers: {
+              Authorization: `Bearer ${config.apiKey}`,
+            },
+            signal: controller.signal,
+          });
+          const raw = await upstream.text();
+          if (!upstream.ok) {
+            throw new Error(`nanogpt (${upstream.status}): ${raw.slice(0, 200)}`);
+          }
+          const parsed = JSON.parse(raw) as
+            | Array<Record<string, unknown>>
+            | { data?: Array<Record<string, unknown>>; models?: Array<Record<string, unknown>> };
+          const list = Array.isArray(parsed)
+            ? parsed
+            : Array.isArray(parsed.data)
+              ? parsed.data
+              : Array.isArray(parsed.models)
+                ? parsed.models
+                : [];
+
+          const seen = new Map<string, EmbeddingModelDescriptor>();
+          for (const entry of list) {
+            if (entry.available === false) continue;
+            const id = String(entry.id || entry.model || entry.slug || '').trim();
+            if (!id) continue;
+            const name = String(entry.name || entry.label || id).trim();
+            const dimsRaw = Number(entry.dimensions ?? entry.default_dimensions ?? entry.max_dimensions);
+            const supportsImage =
+              acceptsImageInput(entry) || looksMultimodalEmbeddingModel(id, name);
+            seen.set(id, {
+              id,
+              name,
+              supportsImage,
+              supportsText: true,
+              ...(Number.isFinite(dimsRaw) && dimsRaw > 0 ? { defaultDimensions: dimsRaw } : {}),
+            });
+          }
+          if (seen.size === 0) {
+            for (const p of DEFAULT_EMBEDDING_MODELS.nanogpt) seen.set(p.id, p);
+          }
+          const sorted = Array.from(seen.values())
+            .sort((a, b) => Number(b.supportsImage) - Number(a.supportsImage))
+            .slice(0, 200);
+          res.json({ models: sorted });
+        } finally {
+          clearTimeout(timer);
+        }
+        return;
+      }
+
+      // OpenRouter live embedding models catalog
+      const config = resolveOpenAICompatibleConfig('openrouter');
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      try {
+        const upstream = await fetch(`${config.baseUrl}/embeddings/models`, {
+          method: 'GET',
+          redirect: 'error',
+          headers: {
+            Authorization: `Bearer ${config.apiKey}`,
+            ...config.extraHeaders,
+          },
+          signal: controller.signal,
+        });
+        const raw = await upstream.text();
+        if (!upstream.ok) {
+          throw new Error(`openrouter (${upstream.status}): ${raw.slice(0, 200)}`);
+        }
+        const parsed = JSON.parse(raw) as {
+          data?: Array<Record<string, unknown>>;
+        };
+        const seen = new Map<string, EmbeddingModelDescriptor>();
+        for (const m of parsed.data ?? []) {
+          const id = String(m.id || '').trim();
+          if (!id) continue;
+          const name = String(m.name || id).trim();
+          const arch =
+            m.architecture && typeof m.architecture === 'object'
+              ? (m.architecture as Record<string, unknown>)
+              : null;
+          const inputMods = extractModalityList(arch?.input_modalities);
+          const supportsImage =
+            acceptsImageInput(m) || looksMultimodalEmbeddingModel(id, name);
+          const supportsText = inputMods.length === 0 || inputMods.includes('text');
+          seen.set(id, { id, name, supportsImage, supportsText });
+        }
+        if (seen.size === 0) {
+          for (const p of DEFAULT_EMBEDDING_MODELS.openrouter) seen.set(p.id, p);
+        }
+        const sorted = Array.from(seen.values())
+          .sort((a, b) => Number(b.supportsImage) - Number(a.supportsImage))
+          .slice(0, 200);
+        res.json({ models: sorted });
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      const { status, message } =
+        provider === 'gemini' ? formatGeminiError(err) : formatOpenAICompatibleError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // Batched Embedding Generation (supports Gemini Multimodal, NanoGPT, OpenRouter)
+  app.post('/api/ai/embed', async (req, res) => {
+    const provider = normalizeEmbeddingProvider((req.body as { provider?: unknown })?.provider);
+    try {
+      const {
+        model: requestedModel,
+        modality: rawModality,
+        dimensions: rawDimensions,
+        items,
+      } = (req.body ?? {}) as {
+        model?: string;
+        modality?: unknown;
+        dimensions?: unknown;
+        items?: Array<{
+          id?: string;
+          text?: string;
+          imageBase64?: string;
+          mimeType?: string;
+        }>;
+      };
+
+      const modality: EmbeddingModality =
+        rawModality === 'image' || rawModality === 'text' ? rawModality : 'multimodal';
+
+      if (!Array.isArray(items) || items.length === 0) {
+        res.status(400).json({ error: 'No items provided to embed.' });
+        return;
+      }
+      if (items.length > 24) {
+        res.status(400).json({ error: 'Batch size exceeds 24 items per request.' });
+        return;
+      }
+
+      const parsedDims =
+        typeof rawDimensions === 'number' && Number.isFinite(rawDimensions)
+          ? Math.round(rawDimensions)
+          : undefined;
+      const safeDimensions =
+        parsedDims && parsedDims >= 64 && parsedDims <= 4096 ? parsedDims : undefined;
+
+      const cleanItems = items.map((it, idx) => ({
+        id: typeof it.id === 'string' && it.id.trim() ? it.id.trim() : `item_${idx}`,
+        text: typeof it.text === 'string' ? it.text.trim().slice(0, 8000) : '',
+        imageBase64: typeof it.imageBase64 === 'string' ? it.imageBase64.trim() : '',
+        mimeType:
+          typeof it.mimeType === 'string' && it.mimeType.startsWith('image/')
+            ? it.mimeType
+            : 'image/jpeg',
+      }));
+
+      if (provider === 'gemini') {
+        const chosenModel = resolveGeminiModel(requestedModel || 'gemini-embedding-2');
+        const defaultAi = createGeminiClient();
+        let activeAi = defaultAi;
+        let usingBeta = false;
+
+        const embedOneGemini = async (
+          item: (typeof cleanItems)[number]
+        ): Promise<{ id: string; vector: number[] }> => {
+          const parts: Array<
+            string | { inlineData: { data: string; mimeType: string } }
+          > = [];
+
+          if (modality === 'image') {
+            if (!item.imageBase64) {
+              throw new Error(`Missing image payload for "${item.id}" in image embedding mode.`);
+            }
+            parts.push({
+              inlineData: { data: item.imageBase64, mimeType: item.mimeType },
+            });
+          } else if (modality === 'text') {
+            parts.push(item.text || item.id);
+          } else {
+            if (item.text) parts.push(item.text);
+            if (item.imageBase64) {
+              parts.push({
+                inlineData: { data: item.imageBase64, mimeType: item.mimeType },
+              });
+            }
+            if (parts.length === 0) parts.push(item.id);
+          }
+
+          const contentsPayload =
+            parts.length === 1 && typeof parts[0] === 'string' ? parts[0] : parts;
+
+          const runCall = async (client: GoogleGenAI) =>
+            client.models.embedContent({
+              model: chosenModel,
+              contents: contentsPayload,
+              ...(safeDimensions ? { config: { outputDimensionality: safeDimensions } } : {}),
+            });
+
+          let response;
+          try {
+            response = await runCall(activeAi);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!usingBeta && (msg.includes('404') || msg.includes('NOT_FOUND'))) {
+              activeAi = createGeminiClient('v1beta');
+              usingBeta = true;
+              response = await runCall(activeAi);
+            } else {
+              throw err;
+            }
+          }
+
+          const firstVec =
+            response.embeddings?.[0]?.values ??
+            (response as { embedding?: { values?: number[] } }).embedding?.values;
+          if (!Array.isArray(firstVec) || firstVec.length === 0) {
+            throw new Error(`Gemini model "${chosenModel}" returned an empty embedding vector.`);
+          }
+          return { id: item.id, vector: l2NormalizeVector(firstVec) };
+        };
+
+        // Process up to 3 concurrent items for speed without hammering rate limits
+        const results: Array<{ id: string; vector: number[] }> = new Array(cleanItems.length);
+        let cursor = 0;
+        const workerCount = Math.min(3, cleanItems.length);
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (cursor < cleanItems.length) {
+              const i = cursor++;
+              results[i] = await embedOneGemini(cleanItems[i]);
+            }
+          })
+        );
+
+        res.json({
+          provider: 'gemini',
+          model: chosenModel,
+          modality,
+          dimensions: results[0]?.vector.length ?? 0,
+          embeddings: results,
+        });
+        return;
+      }
+
+      // NanoGPT or OpenRouter OpenAI-compatible embeddings endpoint
+      const defaultFallbackModel =
+        provider === 'openrouter' ? 'openai/text-embedding-3-small' : 'text-embedding-3-small';
+      const config = resolveOpenAICompatibleConfig(provider, requestedModel || defaultFallbackModel);
+
+      const wantsImages =
+        (modality === 'image' || modality === 'multimodal') &&
+        cleanItems.some((it) => Boolean(it.imageBase64));
+
+      let inputPayload: unknown;
+      if (wantsImages) {
+        inputPayload = cleanItems.map((it) => {
+          const contentBlocks: Array<Record<string, unknown>> = [];
+          if (modality !== 'image' && it.text) {
+            contentBlocks.push({ type: 'text', text: it.text });
+          }
+          if (it.imageBase64) {
+            contentBlocks.push({
+              type: 'image_url',
+              image_url: { url: `data:${it.mimeType};base64,${it.imageBase64}` },
+            });
+          }
+          if (contentBlocks.length === 0) {
+            contentBlocks.push({ type: 'text', text: it.text || it.id });
+          }
+          return { content: contentBlocks };
+        });
+      } else {
+        inputPayload = cleanItems.map((it) => it.text || it.id);
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 45000);
+      try {
+        const upstream = await fetch(`${config.baseUrl}/embeddings`, {
+          method: 'POST',
+          redirect: 'error',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${config.apiKey}`,
+            ...config.extraHeaders,
+          },
+          body: JSON.stringify({
+            model: config.model,
+            input: inputPayload,
+            encoding_format: 'float',
+            ...(safeDimensions ? { dimensions: safeDimensions } : {}),
+          }),
+          signal: controller.signal,
+        });
+
+        const raw = await upstream.text();
+        if (!upstream.ok) {
+          let readable = raw.slice(0, 260);
+          try {
+            const parsedErr = JSON.parse(raw) as { error?: { message?: string } | string };
+            if (typeof parsedErr.error === 'string') readable = parsedErr.error;
+            else if (parsedErr.error?.message) readable = parsedErr.error.message;
+          } catch {
+            // Keep raw excerpt
+          }
+          if (wantsImages && (upstream.status === 400 || upstream.status === 422)) {
+            throw new Error(
+              `${provider} model "${config.model}" rejected image input (${readable}). Switch to Text mode or choose a multimodal embedding model like Gemini (gemini-embedding-2).`
+            );
+          }
+          throw new Error(`${provider} (${upstream.status}): ${readable}`);
+        }
+
+        const parsed = JSON.parse(raw) as {
+          data?: Array<{ index?: number; embedding?: number[] }>;
+        };
+        const rows = Array.isArray(parsed.data) ? [...parsed.data] : [];
+        rows.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+
+        if (rows.length !== cleanItems.length) {
+          throw new Error(
+            `${provider} returned ${rows.length} embedding(s) for ${cleanItems.length} item(s).`
+          );
+        }
+
+        const embeddings = rows.map((row, i) => {
+          if (!Array.isArray(row.embedding) || row.embedding.length === 0) {
+            throw new Error(`Empty embedding vector returned at index ${i}.`);
+          }
+          return {
+            id: cleanItems[i].id,
+            vector: l2NormalizeVector(row.embedding),
+          };
+        });
+
+        res.json({
+          provider,
+          model: config.model,
+          modality,
+          dimensions: embeddings[0]?.vector.length ?? 0,
+          embeddings,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
     } catch (err) {
       const { status, message } =
         provider === 'gemini' ? formatGeminiError(err) : formatOpenAICompatibleError(err);

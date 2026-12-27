@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
   PanelLeftClose,
@@ -11,6 +11,25 @@ import {
   Layers,
 } from 'lucide-react';
 import type { DatasetImage, ReviewStatus } from '../types/annotation';
+
+const QUEUE_WIDTH_STORAGE_KEY = 'reticle_queue_width_v1';
+const DEFAULT_QUEUE_WIDTH = 232;
+const MIN_QUEUE_WIDTH = 180;
+const MAX_QUEUE_WIDTH = 460;
+
+function loadSavedQueueWidth(): number {
+  try {
+    const raw = window.localStorage.getItem(QUEUE_WIDTH_STORAGE_KEY);
+    if (!raw) return DEFAULT_QUEUE_WIDTH;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      return Math.max(MIN_QUEUE_WIDTH, Math.min(MAX_QUEUE_WIDTH, Math.round(parsed)));
+    }
+  } catch {
+    // Ignore storage read issues
+  }
+  return DEFAULT_QUEUE_WIDTH;
+}
 
 interface ImageQueueProps {
   images: DatasetImage[];
@@ -55,6 +74,77 @@ export default function ImageQueue({
 }: ImageQueueProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | ReviewStatus>('all');
+  const [panelWidth, setPanelWidth] = useState<number>(() => loadSavedQueueWidth());
+  const [isResizing, setIsResizing] = useState(false);
+  const widthRef = useRef(panelWidth);
+  widthRef.current = panelWidth;
+
+  const persistWidth = useCallback((w: number) => {
+    try {
+      window.localStorage.setItem(QUEUE_WIDTH_STORAGE_KEY, String(Math.round(w)));
+    } catch {
+      // Ignore storage write issues
+    }
+  }, []);
+
+  const handleStartResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const startX = e.clientX;
+      const startWidth = widthRef.current;
+      setIsResizing(true);
+
+      const prevCursor = document.body.style.cursor;
+      const prevSelect = document.body.style.userSelect;
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+
+      const onMove = (ev: PointerEvent) => {
+        const maxAllowed = Math.min(
+          MAX_QUEUE_WIDTH,
+          Math.max(MIN_QUEUE_WIDTH, window.innerWidth - 520)
+        );
+        const next = Math.max(
+          MIN_QUEUE_WIDTH,
+          Math.min(maxAllowed, Math.round(startWidth + (ev.clientX - startX)))
+        );
+        setPanelWidth(next);
+      };
+
+      const onUp = () => {
+        setIsResizing(false);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevSelect;
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        persistWidth(widthRef.current);
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    },
+    [persistWidth]
+  );
+
+  const handleResetWidth = useCallback(() => {
+    setPanelWidth(DEFAULT_QUEUE_WIDTH);
+    persistWidth(DEFAULT_QUEUE_WIDTH);
+  }, [persistWidth]);
+
+  useEffect(() => {
+    const onWinResize = () => {
+      const maxAllowed = Math.min(
+        MAX_QUEUE_WIDTH,
+        Math.max(MIN_QUEUE_WIDTH, window.innerWidth - 520)
+      );
+      setPanelWidth((prev) => Math.min(prev, maxAllowed));
+    };
+    window.addEventListener('resize', onWinResize);
+    return () => window.removeEventListener('resize', onWinResize);
+  }, []);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -87,7 +177,27 @@ export default function ImageQueue({
   }
 
   return (
-    <aside className="w-[232px] shrink-0 bg-[#12151B] border-r border-[#232834] flex flex-col min-h-0">
+    <aside
+      style={{ width: panelWidth }}
+      className="relative shrink-0 bg-[#12151B] border-r border-[#232834] flex flex-col min-h-0"
+    >
+      {/* Right-edge mouse drag resize handle */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize Image Queue panel"
+        title="Drag to resize · Double-click to reset"
+        onPointerDown={handleStartResize}
+        onDoubleClick={handleResetWidth}
+        className="absolute top-0 bottom-0 -right-1 w-2.5 cursor-col-resize z-30 group flex justify-center touch-none"
+      >
+        <div
+          className={`w-[2px] h-full transition-colors ${
+            isResizing ? 'bg-[#38BDF8]' : 'bg-transparent group-hover:bg-[#38BDF8]/80'
+          }`}
+        />
+      </div>
+
       <div className="px-3 py-2.5 border-b border-[#232834] flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <h2 className="text-xs font-semibold text-[#E8ECF2] truncate">Image Queue</h2>

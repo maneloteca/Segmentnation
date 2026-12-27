@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Eye,
   EyeOff,
@@ -16,6 +16,7 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Pencil,
+  ArrowRightLeft,
 } from 'lucide-react';
 import type {
   AICaptionResult,
@@ -37,6 +38,25 @@ import {
 } from '../utils/geometry';
 
 type InspectorTab = 'annotations' | 'captions' | 'taxonomy';
+
+const INSPECTOR_WIDTH_STORAGE_KEY = 'reticle_inspector_width_v1';
+const DEFAULT_INSPECTOR_WIDTH = 324;
+const MIN_INSPECTOR_WIDTH = 260;
+const MAX_INSPECTOR_WIDTH = 560;
+
+function loadSavedInspectorWidth(): number {
+  try {
+    const raw = window.localStorage.getItem(INSPECTOR_WIDTH_STORAGE_KEY);
+    if (!raw) return DEFAULT_INSPECTOR_WIDTH;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      return Math.max(MIN_INSPECTOR_WIDTH, Math.min(MAX_INSPECTOR_WIDTH, Math.round(parsed)));
+    }
+  } catch {
+    // Ignore storage read issues
+  }
+  return DEFAULT_INSPECTOR_WIDTH;
+}
 
 interface InspectorPanelProps {
   image: DatasetImage | null;
@@ -60,6 +80,7 @@ interface InspectorPanelProps {
   onAcceptAnnotationAI: (annId: string) => void;
   onUpdateImageMeta: (patch: Partial<DatasetImage>) => void;
   onUpdateClasses: (nextClasses: LabelClass[]) => void;
+  onMoveObjectToClass: (fromClassId: string, objectId: string, toClassId: string) => void;
   onDeleteClassOrObject: (target: { kind: 'class'; classId: string } | { kind: 'object'; classId: string; objectId: string }) => void;
   onRunAIDetect: () => void;
   onCancelAIDetect: () => void;
@@ -113,6 +134,7 @@ export default function InspectorPanel({
   onAcceptAnnotationAI,
   onUpdateImageMeta,
   onUpdateClasses,
+  onMoveObjectToClass,
   onDeleteClassOrObject,
   onRunAIDetect,
   onCancelAIDetect,
@@ -136,6 +158,80 @@ export default function InspectorPanel({
   const [newObjName, setNewObjName] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
+  const [movingObjKey, setMovingObjKey] = useState<string | null>(null);
+  const [draggedObj, setDraggedObj] = useState<{ classId: string; objectId: string } | null>(null);
+  const [dragOverClassId, setDragOverClassId] = useState<string | null>(null);
+  const [panelWidth, setPanelWidth] = useState<number>(() => loadSavedInspectorWidth());
+  const [isResizing, setIsResizing] = useState(false);
+  const widthRef = useRef(panelWidth);
+  widthRef.current = panelWidth;
+
+  const persistWidth = useCallback((w: number) => {
+    try {
+      window.localStorage.setItem(INSPECTOR_WIDTH_STORAGE_KEY, String(Math.round(w)));
+    } catch {
+      // Ignore storage write issues
+    }
+  }, []);
+
+  const handleStartResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const startX = e.clientX;
+      const startWidth = widthRef.current;
+      setIsResizing(true);
+
+      const prevCursor = document.body.style.cursor;
+      const prevSelect = document.body.style.userSelect;
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+
+      const onMove = (ev: PointerEvent) => {
+        const maxAllowed = Math.min(
+          MAX_INSPECTOR_WIDTH,
+          Math.max(MIN_INSPECTOR_WIDTH, window.innerWidth - 480)
+        );
+        const next = Math.max(
+          MIN_INSPECTOR_WIDTH,
+          Math.min(maxAllowed, Math.round(startWidth + (startX - ev.clientX)))
+        );
+        setPanelWidth(next);
+      };
+
+      const onUp = () => {
+        setIsResizing(false);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevSelect;
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        persistWidth(widthRef.current);
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    },
+    [persistWidth]
+  );
+
+  const handleResetWidth = useCallback(() => {
+    setPanelWidth(DEFAULT_INSPECTOR_WIDTH);
+    persistWidth(DEFAULT_INSPECTOR_WIDTH);
+  }, [persistWidth]);
+
+  useEffect(() => {
+    const onWinResize = () => {
+      const maxAllowed = Math.min(
+        MAX_INSPECTOR_WIDTH,
+        Math.max(MIN_INSPECTOR_WIDTH, window.innerWidth - 480)
+      );
+      setPanelWidth((prev) => Math.min(prev, maxAllowed));
+    };
+    window.addEventListener('resize', onWinResize);
+    return () => window.removeEventListener('resize', onWinResize);
+  }, []);
 
   // Clear multi-select when switching images
   useEffect(() => {
@@ -304,7 +400,27 @@ export default function InspectorPanel({
   };
 
   return (
-    <aside className="w-[324px] shrink-0 bg-[#12151B] border-l border-[#232834] flex flex-col min-h-0">
+    <aside
+      style={{ width: panelWidth }}
+      className="relative shrink-0 bg-[#12151B] border-l border-[#232834] flex flex-col min-h-0"
+    >
+      {/* Left-edge mouse drag resize handle */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize Inspector panel"
+        title="Drag to resize · Double-click to reset"
+        onPointerDown={handleStartResize}
+        onDoubleClick={handleResetWidth}
+        className="absolute top-0 bottom-0 -left-1 w-2.5 cursor-col-resize z-30 group flex justify-center touch-none"
+      >
+        <div
+          className={`w-[2px] h-full transition-colors ${
+            isResizing ? 'bg-[#38BDF8]' : 'bg-transparent group-hover:bg-[#38BDF8]/80'
+          }`}
+        />
+      </div>
+
       {/* Header with Segmented Tabs */}
       <div className="px-2.5 py-2 border-b border-[#232834] flex items-center justify-between gap-2">
         <div className="flex-1 grid grid-cols-3 gap-1 p-0.5 bg-[#0B0D10] rounded-md border border-[#232834]">
@@ -493,31 +609,36 @@ export default function InspectorPanel({
               </div>
 
               {/* Reassign Class -> Object */}
-              <select
-                value={`${selectedAnn.classId}::${selectedAnn.objectId}`}
-                onChange={(e) => {
-                  const [cId, oId] = e.target.value.split('::');
-                  if (cId && oId) {
-                    onUpdateAnnotation(selectedAnn.id, (a) => ({
-                      ...a,
-                      classId: cId,
-                      objectId: oId,
-                    }));
-                  }
-                }}
-                aria-label="Reassign selected annotation Class and Object"
-                className="w-full bg-[#0B0D10] border border-[#232834] focus:border-[#38BDF8] rounded-md px-2 py-1.5 text-xs text-[#E8ECF2] outline-none"
-              >
-                {classes.map((cls) => (
-                  <optgroup key={cls.id} label={cls.name}>
-                    {cls.objects.map((obj) => (
-                      <option key={obj.id} value={`${cls.id}::${obj.id}`}>
-                        {cls.name} / {obj.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
+              <div className="space-y-1">
+                <label className="text-[10px] font-medium text-[#8B95A5] block">
+                  Class / Object
+                </label>
+                <select
+                  value={`${selectedAnn.classId}::${selectedAnn.objectId}`}
+                  onChange={(e) => {
+                    const [cId, oId] = e.target.value.split('::');
+                    if (cId && oId) {
+                      onUpdateAnnotation(selectedAnn.id, (a) => ({
+                        ...a,
+                        classId: cId,
+                        objectId: oId,
+                      }));
+                    }
+                  }}
+                  aria-label="Reassign selected annotation Class and Object"
+                  className="w-full bg-[#0B0D10] border border-[#232834] focus:border-[#38BDF8] rounded-md px-2 py-1.5 text-xs text-[#E8ECF2] outline-none"
+                >
+                  {classes.map((cls) => (
+                    <optgroup key={cls.id} label={cls.name}>
+                      {cls.objects.map((obj) => (
+                        <option key={obj.id} value={`${cls.id}::${obj.id}`}>
+                          {cls.name} / {obj.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+              </div>
 
               {/* Geometry Readout */}
               <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono tabular-nums text-[#8B95A5]">
@@ -671,70 +792,98 @@ export default function InspectorPanel({
 
           {/* Batch Actions Bar when annotations are checked */}
           {image && validCheckedIds.length > 0 && (
-            <div className="px-3 py-1.5 bg-[#0F1218] border-b border-[#232834] flex items-center justify-between gap-2 text-[11px]">
-              <span className="font-mono tabular-nums text-[#38BDF8]">
-                {validCheckedIds.length} selected
-              </span>
-              <div className="flex items-center gap-1">
-                {image.annotations.some(
-                  (a) => checkedSet.has(a.id) && a.source === 'ai_suggestion'
-                ) && (
+            <div className="px-3 py-2 bg-[#0F1218] border-b border-[#232834] space-y-1.5 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono tabular-nums text-[#38BDF8]">
+                  {validCheckedIds.length} selected
+                </span>
+                <div className="flex items-center gap-1">
+                  {image.annotations.some(
+                    (a) => checkedSet.has(a.id) && a.source === 'ai_suggestion'
+                  ) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onCommitAnnotations(
+                          image.annotations.map((a) =>
+                            checkedSet.has(a.id) && a.source === 'ai_suggestion'
+                              ? { ...a, source: 'manual', confidence: undefined }
+                              : a
+                          )
+                        );
+                      }}
+                      className="px-1.5 py-0.5 rounded bg-[#22C55E]/15 text-[#22C55E] hover:bg-[#22C55E]/25 font-medium transition-colors"
+                    >
+                      Accept AI
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
+                      const anyVisible = image.annotations.some(
+                        (a) => checkedSet.has(a.id) && a.visible
+                      );
                       onCommitAnnotations(
                         image.annotations.map((a) =>
-                          checkedSet.has(a.id) && a.source === 'ai_suggestion'
-                            ? { ...a, source: 'manual', confidence: undefined }
-                            : a
+                          checkedSet.has(a.id) ? { ...a, visible: !anyVisible } : a
                         )
                       );
                     }}
-                    className="px-1.5 py-0.5 rounded bg-[#22C55E]/15 text-[#22C55E] hover:bg-[#22C55E]/25 font-medium transition-colors"
+                    className="px-1.5 py-0.5 rounded bg-[#181C24] hover:bg-[#232834] text-[#CBD5E1] transition-colors"
                   >
-                    Accept AI
+                    {image.annotations.some((a) => checkedSet.has(a.id) && a.visible)
+                      ? 'Hide'
+                      : 'Show'}
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    const anyVisible = image.annotations.some(
-                      (a) => checkedSet.has(a.id) && a.visible
-                    );
-                    onCommitAnnotations(
-                      image.annotations.map((a) =>
-                        checkedSet.has(a.id) ? { ...a, visible: !anyVisible } : a
-                      )
-                    );
-                  }}
-                  className="px-1.5 py-0.5 rounded bg-[#181C24] hover:bg-[#232834] text-[#CBD5E1] transition-colors"
-                >
-                  {image.annotations.some((a) => checkedSet.has(a.id) && a.visible)
-                    ? 'Hide'
-                    : 'Show'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onCommitAnnotations(image.annotations.filter((a) => !checkedSet.has(a.id)));
-                    if (selectedAnnotationId && checkedSet.has(selectedAnnotationId)) {
-                      onSelectAnnotation(null);
-                    }
-                    setCheckedIds([]);
-                  }}
-                  className="px-1.5 py-0.5 rounded bg-[#EF4444]/15 hover:bg-[#EF4444]/25 text-[#FCA5A5] font-medium transition-colors"
-                >
-                  Delete
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCheckedIds([])}
-                  title="Clear selection"
-                  className="p-0.5 rounded text-[#8B95A5] hover:text-white"
-                >
-                  <X className="w-3 h-3" />
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onCommitAnnotations(image.annotations.filter((a) => !checkedSet.has(a.id)));
+                      if (selectedAnnotationId && checkedSet.has(selectedAnnotationId)) {
+                        onSelectAnnotation(null);
+                      }
+                      setCheckedIds([]);
+                    }}
+                    className="px-1.5 py-0.5 rounded bg-[#EF4444]/15 hover:bg-[#EF4444]/25 text-[#FCA5A5] font-medium transition-colors"
+                  >
+                    Delete
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCheckedIds([])}
+                    title="Clear selection"
+                    className="p-0.5 rounded text-[#8B95A5] hover:text-white"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
               </div>
+
+              <select
+                value=""
+                onChange={(e) => {
+                  const [cId, oId] = e.target.value.split('::');
+                  if (!cId || !oId) return;
+                  onCommitAnnotations(
+                    image.annotations.map((a) =>
+                      checkedSet.has(a.id) ? { ...a, classId: cId, objectId: oId } : a
+                    )
+                  );
+                }}
+                aria-label="Reassign checked annotations to Class and Object"
+                className="w-full bg-[#0B0D10] border border-[#232834] focus:border-[#38BDF8] rounded px-2 py-1 text-[11px] text-[#CBD5E1] outline-none"
+              >
+                <option value="">Change class / object for selected…</option>
+                {classes.map((cls) => (
+                  <optgroup key={cls.id} label={cls.name}>
+                    {cls.objects.map((obj) => (
+                      <option key={obj.id} value={`${cls.id}::${obj.id}`}>
+                        {cls.name} / {obj.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
             </div>
           )}
 
@@ -1138,8 +1287,37 @@ export default function InspectorPanel({
               const isExpanded = expandedClasses[cls.id] ?? true;
               const clsCount = taxonomyCounts.classCounts.get(cls.id) ?? 0;
 
+              const isDragTarget =
+                dragOverClassId === cls.id && draggedObj && draggedObj.classId !== cls.id;
+
               return (
-                <div key={cls.id} className="py-1.5">
+                <div
+                  key={cls.id}
+                  onDragOver={(e) => {
+                    if (!draggedObj || draggedObj.classId === cls.id) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dragOverClassId !== cls.id) setDragOverClassId(cls.id);
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      if (dragOverClassId === cls.id) setDragOverClassId(null);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    if (draggedObj && draggedObj.classId !== cls.id) {
+                      onMoveObjectToClass(draggedObj.classId, draggedObj.objectId, cls.id);
+                      setExpandedClasses((prev) => ({ ...prev, [cls.id]: true }));
+                      setMovingObjKey(null);
+                    }
+                    setDraggedObj(null);
+                    setDragOverClassId(null);
+                  }}
+                  className={`py-1.5 transition-colors ${
+                    isDragTarget ? 'bg-[#38BDF8]/10 ring-1 ring-inset ring-[#38BDF8]/50' : ''
+                  }`}
+                >
                   {/* Parent Class Row */}
                   <div className="px-2.5 py-1.5 flex items-center justify-between gap-1.5 hover:bg-[#181C24]/50">
                     <div className="flex items-center gap-1.5 min-w-0 flex-1">
@@ -1264,156 +1442,233 @@ export default function InspectorPanel({
                   {/* Child Objects List */}
                   {isExpanded && (
                     <div className="pl-7 pr-2.5 pb-1 space-y-0.5">
+                      {cls.objects.length === 0 && (
+                        <div className="px-2 py-1.5 text-[11px] text-[#64748B]">
+                          No objects yet — click + or drag an object here.
+                        </div>
+                      )}
                       {cls.objects.map((obj) => {
                         const isActiveTarget =
                           cls.id === activeClassId && obj.id === activeObjectId;
                         const count = taxonomyCounts.objCounts.get(obj.id) ?? 0;
+                        const objMoveKey = `${cls.id}::${obj.id}`;
+                        const isMovingOpen = movingObjKey === objMoveKey;
 
                         return (
-                          <div
-                            key={obj.id}
-                            onClick={() => onSelectActiveTaxonomy(cls.id, obj.id)}
-                            className={`px-2 py-1.5 rounded flex items-center justify-between gap-1.5 cursor-pointer transition-colors ${
-                              isActiveTarget
-                                ? 'bg-[#38BDF8]/12 ring-1 ring-inset ring-[#38BDF8]/40'
-                                : 'hover:bg-[#181C24]'
-                            }`}
-                          >
-                            <div className="flex items-center gap-2 min-w-0 flex-1">
-                              <input
-                                type="color"
-                                value={obj.color}
-                                onClick={(e) => e.stopPropagation()}
-                                onChange={(e) =>
-                                  onUpdateClasses(
-                                    classes.map((c) =>
-                                      c.id === cls.id
-                                        ? {
-                                            ...c,
-                                            objects: c.objects.map((o) =>
-                                              o.id === obj.id
-                                                ? { ...o, color: e.target.value }
-                                                : o
-                                            ),
-                                          }
-                                        : c
-                                    )
-                                  )
-                                }
-                                aria-label={`Color for object ${obj.name}`}
-                                className="w-3.5 h-3.5 rounded bg-transparent border-0 cursor-pointer shrink-0 p-0"
-                              />
-
-                              {editingId === obj.id ? (
-                                <input
-                                  type="text"
-                                  autoFocus
-                                  value={editingText}
-                                  onClick={(e) => e.stopPropagation()}
-                                  onChange={(e) => setEditingText(e.target.value)}
-                                  onBlur={() => handleCommitRename('object', cls.id, obj.id)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter')
-                                      handleCommitRename('object', cls.id, obj.id);
-                                    if (e.key === 'Escape') setEditingId(null);
-                                  }}
-                                  className="flex-1 bg-[#0B0D10] border border-[#38BDF8] rounded px-1.5 py-0.5 text-xs text-white outline-none"
-                                />
-                              ) : (
-                                <span
-                                  className={`text-xs truncate ${
-                                    isActiveTarget
-                                      ? 'font-medium text-white'
-                                      : 'text-[#CBD5E1]'
-                                  }`}
-                                >
-                                  {obj.name}
-                                </span>
-                              )}
-
-                              <span className="text-[11px] font-mono tabular-nums text-[#64748B] shrink-0">
-                                {count}
-                              </span>
-                            </div>
-
+                          <div key={obj.id} className="space-y-1">
                             <div
-                              className="flex items-center gap-1 shrink-0"
-                              onClick={(e) => e.stopPropagation()}
+                              draggable={classes.length > 1 && editingId !== obj.id}
+                              onDragStart={(e) => {
+                                setDraggedObj({ classId: cls.id, objectId: obj.id });
+                                e.dataTransfer.effectAllowed = 'move';
+                                e.dataTransfer.setData('text/plain', obj.id);
+                              }}
+                              onDragEnd={() => {
+                                setDraggedObj(null);
+                                setDragOverClassId(null);
+                              }}
+                              onClick={() => onSelectActiveTaxonomy(cls.id, obj.id)}
+                              className={`px-2 py-1.5 rounded flex items-center justify-between gap-1.5 cursor-pointer transition-colors ${
+                                isActiveTarget
+                                  ? 'bg-[#38BDF8]/12 ring-1 ring-inset ring-[#38BDF8]/40'
+                                  : 'hover:bg-[#181C24]'
+                              }`}
                             >
-                              <select
-                                value={obj.hotkey ?? ''}
-                                onChange={(e) =>
-                                  handleAssignHotkey(cls.id, obj.id, e.target.value)
-                                }
-                                title="Assign quick hotkey 1–9"
-                                aria-label={`Hotkey for ${obj.name}`}
-                                className="bg-[#0B0D10] border border-[#232834] rounded px-1 py-0.5 text-[10px] font-mono text-[#8B95A5] outline-none"
-                              >
-                                <option value="">-</option>
-                                {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((k) => (
-                                  <option key={k} value={k}>
-                                    {k}
-                                  </option>
-                                ))}
-                              </select>
-
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingId(obj.id);
-                                  setEditingText(obj.name);
-                                }}
-                                title="Rename object"
-                                className="p-1 rounded text-[#8B95A5] hover:text-white hover:bg-[#232834]"
-                              >
-                                <Pencil className="w-3 h-3" />
-                              </button>
-
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onUpdateClasses(
-                                    classes.map((c) =>
-                                      c.id === cls.id
-                                        ? {
-                                            ...c,
-                                            objects: c.objects.map((o) =>
-                                              o.id === obj.id
-                                                ? { ...o, visible: !o.visible }
-                                                : o
-                                            ),
-                                          }
-                                        : c
+                              <div className="flex items-center gap-2 min-w-0 flex-1">
+                                <input
+                                  type="color"
+                                  value={obj.color}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) =>
+                                    onUpdateClasses(
+                                      classes.map((c) =>
+                                        c.id === cls.id
+                                          ? {
+                                              ...c,
+                                              objects: c.objects.map((o) =>
+                                                o.id === obj.id
+                                                  ? { ...o, color: e.target.value }
+                                                  : o
+                                              ),
+                                            }
+                                          : c
+                                      )
                                     )
-                                  )
-                                }
-                                title={obj.visible ? 'Hide object' : 'Show object'}
-                                className="p-1 rounded text-[#8B95A5] hover:text-white hover:bg-[#232834]"
-                              >
-                                {obj.visible ? (
-                                  <Eye className="w-3 h-3" />
-                                ) : (
-                                  <EyeOff className="w-3 h-3 text-[#64748B]" />
-                                )}
-                              </button>
+                                  }
+                                  aria-label={`Color for object ${obj.name}`}
+                                  className="w-3.5 h-3.5 rounded bg-transparent border-0 cursor-pointer shrink-0 p-0"
+                                />
 
-                              {cls.objects.length > 1 && (
+                                {editingId === obj.id ? (
+                                  <input
+                                    type="text"
+                                    autoFocus
+                                    value={editingText}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onChange={(e) => setEditingText(e.target.value)}
+                                    onBlur={() => handleCommitRename('object', cls.id, obj.id)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter')
+                                        handleCommitRename('object', cls.id, obj.id);
+                                      if (e.key === 'Escape') setEditingId(null);
+                                    }}
+                                    className="flex-1 bg-[#0B0D10] border border-[#38BDF8] rounded px-1.5 py-0.5 text-xs text-white outline-none"
+                                  />
+                                ) : (
+                                  <span
+                                    className={`text-xs truncate ${
+                                      isActiveTarget
+                                        ? 'font-medium text-white'
+                                        : 'text-[#CBD5E1]'
+                                    }`}
+                                  >
+                                    {obj.name}
+                                  </span>
+                                )}
+
+                                <span className="text-[11px] font-mono tabular-nums text-[#64748B] shrink-0">
+                                  {count}
+                                </span>
+                              </div>
+
+                              <div
+                                className="flex items-center gap-1 shrink-0"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <select
+                                  value={obj.hotkey ?? ''}
+                                  onChange={(e) =>
+                                    handleAssignHotkey(cls.id, obj.id, e.target.value)
+                                  }
+                                  title="Assign quick hotkey 1–9"
+                                  aria-label={`Hotkey for ${obj.name}`}
+                                  className="bg-[#0B0D10] border border-[#232834] rounded px-1 py-0.5 text-[10px] font-mono text-[#8B95A5] outline-none"
+                                >
+                                  <option value="">-</option>
+                                  {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((k) => (
+                                    <option key={k} value={k}>
+                                      {k}
+                                    </option>
+                                  ))}
+                                </select>
+
+                                {classes.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setMovingObjKey(isMovingOpen ? null : objMoveKey)
+                                    }
+                                    title="Change parent class"
+                                    aria-label={`Change class for ${obj.name}`}
+                                    className={`p-1 rounded transition-colors ${
+                                      isMovingOpen
+                                        ? 'text-[#38BDF8] bg-[#232834]'
+                                        : 'text-[#8B95A5] hover:text-[#38BDF8] hover:bg-[#232834]'
+                                    }`}
+                                  >
+                                    <ArrowRightLeft className="w-3 h-3" />
+                                  </button>
+                                )}
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingId(obj.id);
+                                    setEditingText(obj.name);
+                                  }}
+                                  title="Rename object"
+                                  className="p-1 rounded text-[#8B95A5] hover:text-white hover:bg-[#232834]"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                </button>
+
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    onDeleteClassOrObject({
-                                      kind: 'object',
-                                      classId: cls.id,
-                                      objectId: obj.id,
-                                    })
+                                    onUpdateClasses(
+                                      classes.map((c) =>
+                                        c.id === cls.id
+                                          ? {
+                                              ...c,
+                                              objects: c.objects.map((o) =>
+                                                o.id === obj.id
+                                                  ? { ...o, visible: !o.visible }
+                                                  : o
+                                              ),
+                                            }
+                                          : c
+                                      )
+                                    )
                                   }
-                                  title="Delete object"
-                                  className="p-1 rounded text-[#8B95A5] hover:text-[#EF4444] hover:bg-[#232834]"
+                                  title={obj.visible ? 'Hide object' : 'Show object'}
+                                  className="p-1 rounded text-[#8B95A5] hover:text-white hover:bg-[#232834]"
                                 >
-                                  <Trash2 className="w-3 h-3" />
+                                  {obj.visible ? (
+                                    <Eye className="w-3 h-3" />
+                                  ) : (
+                                    <EyeOff className="w-3 h-3 text-[#64748B]" />
+                                  )}
                                 </button>
-                              )}
+
+                                {cls.objects.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onDeleteClassOrObject({
+                                        kind: 'object',
+                                        classId: cls.id,
+                                        objectId: obj.id,
+                                      })
+                                    }
+                                    title="Delete object"
+                                    className="p-1 rounded text-[#8B95A5] hover:text-[#EF4444] hover:bg-[#232834]"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
                             </div>
+
+                            {isMovingOpen && (
+                              <div
+                                onClick={(e) => e.stopPropagation()}
+                                className="mx-1 px-2 py-1.5 rounded bg-[#0B0D10] border border-[#38BDF8]/40 flex items-center gap-1.5"
+                              >
+                                <span className="text-[10px] text-[#8B95A5] shrink-0">Class:</span>
+                                <select
+                                  autoFocus
+                                  value={cls.id}
+                                  onChange={(e) => {
+                                    const targetId = e.target.value;
+                                    if (targetId && targetId !== cls.id) {
+                                      onMoveObjectToClass(cls.id, obj.id, targetId);
+                                      setExpandedClasses((prev) => ({
+                                        ...prev,
+                                        [targetId]: true,
+                                      }));
+                                    }
+                                    setMovingObjKey(null);
+                                  }}
+                                  aria-label={`Select new parent class for ${obj.name}`}
+                                  className="flex-1 min-w-0 bg-[#12151B] border border-[#232834] focus:border-[#38BDF8] rounded px-1.5 py-0.5 text-[11px] text-[#E8ECF2] outline-none"
+                                >
+                                  {classes.map((targetCls) => (
+                                    <option key={targetCls.id} value={targetCls.id}>
+                                      {targetCls.name}
+                                      {targetCls.id === cls.id ? ' (current)' : ''}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={() => setMovingObjKey(null)}
+                                  aria-label="Cancel move"
+                                  className="p-0.5 text-[#8B95A5] hover:text-white"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                            )}
                           </div>
                         );
                       })}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -38,6 +38,35 @@ interface DatasetChatDockProps {
 }
 
 type DockMode = 'collapsed' | 'compact' | 'expanded';
+type ChatResizeEdge = 'n' | 'w' | 'e' | 'nw' | 'ne';
+
+const CHAT_SIZE_STORAGE_KEY = 'reticle_chat_dock_size_v1';
+const DEFAULT_CHAT_WIDTH = 820;
+const DEFAULT_CHAT_HEIGHT = 290;
+const EXPANDED_CHAT_HEIGHT = 430;
+const MIN_CHAT_WIDTH = 420;
+const MAX_CHAT_WIDTH = 1360;
+const MIN_CHAT_HEIGHT = 200;
+const MAX_CHAT_HEIGHT = 760;
+
+function loadSavedChatSize(): { width: number; height: number } {
+  try {
+    const raw = window.localStorage.getItem(CHAT_SIZE_STORAGE_KEY);
+    if (!raw) return { width: DEFAULT_CHAT_WIDTH, height: DEFAULT_CHAT_HEIGHT };
+    const parsed = JSON.parse(raw) as Partial<{ width: number; height: number }>;
+    const w =
+      typeof parsed.width === 'number' && Number.isFinite(parsed.width)
+        ? Math.max(MIN_CHAT_WIDTH, Math.min(MAX_CHAT_WIDTH, Math.round(parsed.width)))
+        : DEFAULT_CHAT_WIDTH;
+    const h =
+      typeof parsed.height === 'number' && Number.isFinite(parsed.height)
+        ? Math.max(MIN_CHAT_HEIGHT, Math.min(MAX_CHAT_HEIGHT, Math.round(parsed.height)))
+        : DEFAULT_CHAT_HEIGHT;
+    return { width: w, height: h };
+  } catch {
+    return { width: DEFAULT_CHAT_WIDTH, height: DEFAULT_CHAT_HEIGHT };
+  }
+}
 
 const QUICK_PROMPTS = [
   'Review lighting, framing, and consistency of these images',
@@ -63,8 +92,93 @@ export default function DatasetChatDock({
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [panelSize, setPanelSize] = useState<{ width: number; height: number }>(() =>
+    loadSavedChatSize()
+  );
+  const [resizingEdge, setResizingEdge] = useState<ChatResizeEdge | null>(null);
+  const sizeRef = useRef(panelSize);
+  sizeRef.current = panelSize;
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  const persistPanelSize = useCallback((next: { width: number; height: number }) => {
+    try {
+      window.localStorage.setItem(CHAT_SIZE_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage write issues
+    }
+  }, []);
+
+  const handleStartResize = useCallback(
+    (edge: ChatResizeEdge) => (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const startW = sizeRef.current.width;
+      const startH = sizeRef.current.height;
+      setResizingEdge(edge);
+
+      const cursorMap: Record<ChatResizeEdge, string> = {
+        n: 'ns-resize',
+        w: 'ew-resize',
+        e: 'ew-resize',
+        nw: 'nwse-resize',
+        ne: 'nesw-resize',
+      };
+      const prevCursor = document.body.style.cursor;
+      const prevSelect = document.body.style.userSelect;
+      document.body.style.cursor = cursorMap[edge];
+      document.body.style.userSelect = 'none';
+
+      const onMove = (ev: PointerEvent) => {
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+        const maxW = Math.min(MAX_CHAT_WIDTH, Math.max(MIN_CHAT_WIDTH, window.innerWidth - 24));
+        const maxH = Math.min(MAX_CHAT_HEIGHT, Math.max(MIN_CHAT_HEIGHT, window.innerHeight - 96));
+
+        let nextW = startW;
+        let nextH = startH;
+
+        if (edge === 'n' || edge === 'nw' || edge === 'ne') {
+          nextH = Math.max(MIN_CHAT_HEIGHT, Math.min(maxH, Math.round(startH - dy)));
+        }
+        // Panel is centered horizontally (left-1/2 -translate-x-1/2), so 2*dx keeps the dragged edge 1:1 with cursor
+        if (edge === 'w' || edge === 'nw') {
+          nextW = Math.max(MIN_CHAT_WIDTH, Math.min(maxW, Math.round(startW - dx * 2)));
+        } else if (edge === 'e' || edge === 'ne') {
+          nextW = Math.max(MIN_CHAT_WIDTH, Math.min(maxW, Math.round(startW + dx * 2)));
+        }
+
+        setPanelSize({ width: nextW, height: nextH });
+        setDockMode(nextH >= 380 ? 'expanded' : 'compact');
+      };
+
+      const onUp = () => {
+        setResizingEdge(null);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevSelect;
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        persistPanelSize(sizeRef.current);
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    },
+    [persistPanelSize]
+  );
+
+  const handleResetChatSize = useCallback(() => {
+    const next = { width: DEFAULT_CHAT_WIDTH, height: DEFAULT_CHAT_HEIGHT };
+    setPanelSize(next);
+    setDockMode('compact');
+    persistPanelSize(next);
+  }, [persistPanelSize]);
 
   const imageById = useMemo(() => new Map(images.map((i) => [i.id, i])), [images]);
   const inspection = useMemo(() => inspectCollection(images), [images]);
@@ -237,7 +351,13 @@ export default function DatasetChatDock({
           <button
             type="button"
             onClick={() =>
-              setDockMode((m) => (m === 'collapsed' ? 'compact' : 'collapsed'))
+              setDockMode((m) =>
+                m === 'collapsed'
+                  ? sizeRef.current.height >= 380
+                    ? 'expanded'
+                    : 'compact'
+                  : 'collapsed'
+              )
             }
             className="flex items-center gap-2 text-xs font-semibold text-[#E8ECF2] hover:text-white transition-colors whitespace-nowrap"
           >
@@ -277,10 +397,6 @@ export default function DatasetChatDock({
               Entire Dataset ({images.length})
             </button>
           </div>
-
-          <span className="text-[11px] text-[#8B95A5] truncate hidden md:inline">
-            Ask questions about selected images or apply AI captions, tags, and folders
-          </span>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
@@ -297,7 +413,13 @@ export default function DatasetChatDock({
           <button
             type="button"
             onClick={() =>
-              setDockMode((m) => (m === 'collapsed' ? 'compact' : 'collapsed'))
+              setDockMode((m) =>
+                m === 'collapsed'
+                  ? sizeRef.current.height >= 380
+                    ? 'expanded'
+                    : 'compact'
+                  : 'collapsed'
+              )
             }
             className="p-1 rounded text-[#8B95A5] hover:text-[#E8ECF2] hover:bg-[#181C24] transition-colors"
             title={dockMode === 'collapsed' ? 'Open Dataset Chat' : 'Collapse Dataset Chat'}
@@ -312,13 +434,100 @@ export default function DatasetChatDock({
         </div>
       </div>
 
-      {/* Centered Bottom-Anchored Chat Panel (does not crush sidebars or canvas) */}
+      {/* Centered Bottom-Anchored Resizable Chat Panel (does not crush sidebars or canvas) */}
       {dockMode !== 'collapsed' && (
         <div
-          className={`absolute bottom-0 left-1/2 -translate-x-1/2 w-[min(92vw,820px)] rounded-t-lg border border-b-0 border-[#2D3545] bg-[#12151B] shadow-[0_-12px_40px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden transition-[height] duration-150 ${
-            dockMode === 'compact' ? 'h-[290px]' : 'h-[430px] max-h-[62vh]'
+          style={{
+            width: panelSize.width,
+            height: panelSize.height,
+            maxWidth: 'calc(100vw - 24px)',
+            maxHeight: 'calc(100vh - 96px)',
+          }}
+          className={`absolute bottom-0 left-1/2 -translate-x-1/2 rounded-t-lg border border-b-0 border-[#2D3545] bg-[#12151B] shadow-[0_-12px_40px_rgba(0,0,0,0.65)] flex flex-col overflow-visible ${
+            resizingEdge ? '' : 'transition-[height,width] duration-150'
           }`}
         >
+          {/* Top-edge vertical resize handle */}
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Resize Dataset Chat height"
+            title="Drag to resize height · Double-click to reset size"
+            onPointerDown={handleStartResize('n')}
+            onDoubleClick={handleResetChatSize}
+            className="absolute top-0 left-3 right-3 h-2.5 -translate-y-1/2 cursor-ns-resize z-30 group flex items-center justify-center touch-none"
+          >
+            <div
+              className={`absolute inset-x-0 top-1/2 -translate-y-1/2 h-[2px] transition-colors ${
+                resizingEdge === 'n' || resizingEdge === 'nw' || resizingEdge === 'ne'
+                  ? 'bg-[#38BDF8]'
+                  : 'bg-transparent group-hover:bg-[#38BDF8]/70'
+              }`}
+            />
+            <div
+              className={`relative w-10 h-[3px] rounded-full transition-colors ${
+                resizingEdge === 'n' || resizingEdge === 'nw' || resizingEdge === 'ne'
+                  ? 'bg-[#38BDF8]'
+                  : 'bg-[#323949] group-hover:bg-[#38BDF8]'
+              }`}
+            />
+          </div>
+
+          {/* Left-edge horizontal resize handle */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize Dataset Chat width from left edge"
+            title="Drag to resize width · Double-click to reset size"
+            onPointerDown={handleStartResize('w')}
+            onDoubleClick={handleResetChatSize}
+            className="absolute top-3 bottom-0 left-0 w-2.5 -translate-x-1/2 cursor-ew-resize z-30 group flex justify-center touch-none"
+          >
+            <div
+              className={`w-[2px] h-full transition-colors ${
+                resizingEdge === 'w' || resizingEdge === 'nw'
+                  ? 'bg-[#38BDF8]'
+                  : 'bg-transparent group-hover:bg-[#38BDF8]/80'
+              }`}
+            />
+          </div>
+
+          {/* Right-edge horizontal resize handle */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize Dataset Chat width from right edge"
+            title="Drag to resize width · Double-click to reset size"
+            onPointerDown={handleStartResize('e')}
+            onDoubleClick={handleResetChatSize}
+            className="absolute top-3 bottom-0 right-0 w-2.5 translate-x-1/2 cursor-ew-resize z-30 group flex justify-center touch-none"
+          >
+            <div
+              className={`w-[2px] h-full transition-colors ${
+                resizingEdge === 'e' || resizingEdge === 'ne'
+                  ? 'bg-[#38BDF8]'
+                  : 'bg-transparent group-hover:bg-[#38BDF8]/80'
+              }`}
+            />
+          </div>
+
+          {/* Top-left & Top-right corner resize handles */}
+          <div
+            aria-label="Resize Dataset Chat from top-left corner"
+            title="Drag corner to resize · Double-click to reset size"
+            onPointerDown={handleStartResize('nw')}
+            onDoubleClick={handleResetChatSize}
+            className="absolute top-0 left-0 w-3.5 h-3.5 -translate-x-1/2 -translate-y-1/2 cursor-nwse-resize z-40 touch-none"
+          />
+          <div
+            aria-label="Resize Dataset Chat from top-right corner"
+            title="Drag corner to resize · Double-click to reset size"
+            onPointerDown={handleStartResize('ne')}
+            onDoubleClick={handleResetChatSize}
+            className="absolute top-0 right-0 w-3.5 h-3.5 translate-x-1/2 -translate-y-1/2 cursor-nesw-resize z-40 touch-none"
+          />
+
+          <div className="flex-1 min-h-0 flex flex-col rounded-t-lg overflow-hidden">
           {/* Panel Header */}
           <div className="h-[36px] shrink-0 px-3.5 flex items-center justify-between gap-3 border-b border-[#232834] bg-[#0F1218]">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -389,9 +598,16 @@ export default function DatasetChatDock({
 
               <button
                 type="button"
-                onClick={() =>
-                  setDockMode((m) => (m === 'expanded' ? 'compact' : 'expanded'))
-                }
+                onClick={() => {
+                  const nextExpanded = dockMode !== 'expanded';
+                  const targetH = nextExpanded
+                    ? Math.min(EXPANDED_CHAT_HEIGHT, Math.max(MIN_CHAT_HEIGHT, Math.floor(window.innerHeight * 0.62)))
+                    : DEFAULT_CHAT_HEIGHT;
+                  const next = { width: sizeRef.current.width, height: targetH };
+                  setPanelSize(next);
+                  setDockMode(nextExpanded ? 'expanded' : 'compact');
+                  persistPanelSize(next);
+                }}
                 className="p-1 rounded text-[#8B95A5] hover:text-[#E8ECF2] hover:bg-[#181C24] transition-colors"
                 title={dockMode === 'expanded' ? 'Default size' : 'Taller panel'}
                 aria-label={dockMode === 'expanded' ? 'Default size' : 'Taller panel'}
@@ -587,6 +803,7 @@ export default function DatasetChatDock({
               </button>
             )}
           </form>
+          </div>
         </div>
       )}
     </section>
